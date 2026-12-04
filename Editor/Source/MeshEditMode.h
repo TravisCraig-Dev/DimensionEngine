@@ -54,6 +54,7 @@ namespace Editor
                              bool focused, bool blocked);
         // The Inspector's Modifiers section (under the Mesh Renderer) for an object whose mesh is a model made in the
         // editor: the model's modifier stack, edited live (in Edit Mode on that object, as undo steps of it).
+        void DrawMaterialSlots(Modeling::EditableMesh& mesh, bool live, const std::function<void(const char*)>& begin);
         void DrawModifierPanel(Entity e);
         // The question asked before editing an object whose mesh is not a model (call each frame).
         void DrawPopups();
@@ -102,6 +103,11 @@ namespace Editor
         static Entity CreateModelObject(EditorContext& ctx, Primitive p, Entity parent = Entity::Null());
         // A new model file (unique name in `folder`) holding `mesh`; returns its handle.
         static AssetHandle CreateModelAsset(const Modeling::EditableMesh& mesh, const fs::path& folder, const std::string& name);
+        // The editable model of an imported one (glTF, FBX, OBJ): `<name>.dmodel` beside it, made the first time.
+        // The imported file stays as it is. A model made in the editor is its own; None if the mesh can't be read.
+        static AssetHandle EditableModelFor(AssetHandle mesh);
+        // The material slots of `model` (made from `source`) use `source`'s materials; embedded ones are extracted.
+        static void TakeMaterials(Modeling::EditableMesh& model, AssetHandle source);
         // Object > Join (Ctrl+J outside Edit Mode): the other selected objects' meshes join the primary one's model
         // (which must be a model made in the editor); the other objects go.
         static bool JoinSelected(EditorContext& ctx);

@@ -240,6 +240,18 @@ namespace Dimension::Modeling
         float Duration() const { return Keys.empty() ? 0.0f : Keys.back().Time; }
     };
 
+    // A material slot of a model: faces use it by index (Face::Material). The material asset (a .mat GUID; 0 = none)
+    // draws its faces unless the Mesh Renderer overrides the slot.
+    struct MaterialSlot
+    {
+        std::string Name;
+        uint64_t Material = 0;
+        MaterialSlot() = default;
+        MaterialSlot(std::string name, uint64_t material = 0) : Name(std::move(name)), Material(material) {}
+        MaterialSlot(const char* name) : Name(name) {}
+        bool operator==(const MaterialSlot&) const = default;
+    };
+
     // A polygon mesh for modeling (like Blender's edit mesh): n-gons with per-corner UVs, wire edges, edge attributes
     // (sharp, seam, crease), per-element selection and hiding, and material slots. Positions are in the model's own
     // space. ToMeshData triangulates it for rendering; Save/Load read and write .dmodel files.
@@ -252,7 +264,7 @@ namespace Dimension::Modeling
         std::vector<Face> Faces;
         std::vector<EdgeKey> LooseEdges;                // wire edges (not part of any face)
         std::unordered_map<EdgeKey, EdgeData> EdgeAttrs; // per-edge data (missing = default)
-        std::vector<std::string> MaterialSlots;          // empty: one slot drawn with the renderer's material
+        std::vector<MaterialSlot> MaterialSlots;         // empty: one slot drawn with the renderer's material
         bool AutoSmooth = false;                          // smooth faces split where they meet at more than this
         float AutoSmoothAngle = 30.0f;                    // degrees
         std::vector<Modifier> Modifiers;                  // applied in order by ToMeshData (Modifiers.h)

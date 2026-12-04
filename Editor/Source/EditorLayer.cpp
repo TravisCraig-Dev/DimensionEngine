@@ -1155,12 +1155,15 @@ namespace Editor
     void EditorLayer::OpenModelMode(AssetHandle model)
     {
         const AssetMetadata* meta = AssetManager::GetMetadata(model);
-        if (!meta || meta->Path.extension() != ".dmodel")
+        if (!meta || meta->Type != AssetType::Mesh)
         {
-            Log::Warn("Model Mode opens models made in the editor (.dmodel files)");
+            Log::Warn("Model Mode opens 3D models (.dmodel, glTF, FBX, OBJ)");
             return;
         }
         if (m_Ctx.IsPlaying()) Stop();
+        // An imported model is edited as a model made in the editor: its .dmodel copy beside it.
+        model = MeshEditMode::EditableModelFor(model);
+        if (!model.IsValid()) return;
         // The model shows in the editor's windows: Code Mode closes and the song and image (if open) are put aside.
         HideWorkspaces();
         if (m_Ctx.InModelMode() && model == m_Ctx.ModelModeAsset()) return;
@@ -1390,6 +1393,15 @@ namespace Editor
             for (AssetHandle h : AssetManager::GetAssetsOfType(models ? AssetType::Mesh : images ? AssetType::ImageDocument : AssetType::Song))
                 if (const AssetMetadata* meta = AssetManager::GetMetadata(h); meta && (!models || meta->Path.extension() == ".dmodel"))
                     list.emplace_back(AssetManager::GetDisplayName(h), h);
+            // Models: the imported ones that have no editable copy yet too (opening one makes it).
+            if (models)
+                for (AssetHandle h : AssetManager::GetAssetsOfType(AssetType::Mesh))
+                    if (const AssetMetadata* meta = AssetManager::GetMetadata(h); meta && meta->Path.extension() != ".dmodel" &&
+                                                                                   !AssetManager::IsSubAsset(h))
+                    {
+                        fs::path abs = AssetManager::GetAbsolutePath(h);
+                        if (!fs::exists(abs.parent_path() / (abs.stem().string() + ".dmodel"))) textures.emplace_back(meta->Path.generic_string(), h);
+                    }
             // Images: the textures that have no .dimage yet too (opening one makes it).
             if (images)
                 for (AssetHandle h : AssetManager::GetAssetsOfType(AssetType::Texture))
@@ -1412,7 +1424,7 @@ namespace Editor
             }
             if (list.empty())
                 ImGui::TextDisabled(models ? "No models in the project yet" : images ? "No images in the project yet" : "No songs in the project yet");
-            if (!textures.empty() && ImGui::BeginMenu("Textures"))
+            if (!textures.empty() && ImGui::BeginMenu(models ? "Imported Models" : "Textures"))
             {
                 for (const auto& [label, h] : textures)
                 {

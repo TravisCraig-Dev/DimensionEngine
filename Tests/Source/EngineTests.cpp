@@ -20648,6 +20648,51 @@ namespace
         CHECK(even);
     }
 
+    // A .dmodel's material slots hold material assets: kept by the file (old files with names only still load), passed
+    // to the asset manager through MeshData (ImportedMaterial::Asset), and shipped with the model by builds.
+    void TestModelSlotMaterials()
+    {
+        using namespace Modeling;
+        fs::path assets = fs::temp_directory_path() / "dimension_slot_materials" / "Assets";
+        std::error_code ec;
+        fs::remove_all(assets.parent_path(), ec);
+        fs::create_directories(assets);
+        Material red;
+        red.BaseColor = glm::vec4(1, 0, 0, 1);
+        CHECK(red.Save(assets / "Red.mat"));
+        Material blue;
+        blue.BaseColor = glm::vec4(0, 0, 1, 1);
+        CHECK(blue.Save(assets / "Blue.mat"));
+        AssetManager::Init(assets);
+        AssetHandle redH = AssetManager::GetHandle(assets / "Red.mat"), blueH = AssetManager::GetHandle(assets / "Blue.mat");
+        CHECK(redH.IsValid() && blueH.IsValid());
+
+        EditableMesh m = EditableMesh::FromMeshData(MeshData::Cube());
+        m.MaterialSlots = { MaterialSlot("Paint", (uint64_t)redH), "Trim" };
+        m.Faces[0].Material = 1;
+        CHECK(m.Save(assets / "Box.dmodel"));
+        EditableMesh back;
+        CHECK(EditableMesh::Load(assets / "Box.dmodel", back));
+        CHECK(back.MaterialSlots == m.MaterialSlots && back.MaterialSlots[0].Material == (uint64_t)redH && back.MaterialSlots[1].Material == 0);
+        nlohmann::json old = back.ToJson();
+        old["materials"] = { "A", "B" }; // (files from before slots had materials)
+        EditableMesh fromOld;
+        CHECK(EditableMesh::FromJson(old, fromOld) && fromOld.MaterialSlots.size() == 2 && fromOld.MaterialSlots[1].Name == "B" &&
+              fromOld.MaterialSlots[1].Material == 0);
+        // Through ToMeshData and back (an editable copy of a model made in the editor keeps them).
+        MeshData data = m.ToMeshData();
+        CHECK(data.Materials.size() == 2 && data.Materials[0].Asset == (uint64_t)redH);
+        CHECK(EditableMesh::FromMeshData(data).MaterialSlots[0].Material == (uint64_t)redH);
+
+        AssetHandle box = AssetManager::Import(assets / "Box.dmodel");
+        auto deps = AssetDependencies::Collect({ box }, false);
+        CHECK(deps.Assets.contains(redH) && !deps.Assets.contains(blueH));
+        auto direct = AssetDependencies::Direct(box);
+        CHECK(std::find(direct.begin(), direct.end(), redH) != direct.end());
+        AssetManager::Shutdown();
+        fs::remove_all(assets.parent_path(), ec);
+    }
+
     void TestModelingFiles()
     {
         using namespace ModelingTest;
@@ -23725,6 +23770,7 @@ int main(int argc, char** argv)
     Run("Modeling selection", TestModelingSelection);
     Run("Modeling edits", TestModelingEdits);
     Run("Modeling files and ray casts", TestModelingFiles);
+    Run("Modeling slot materials", TestModelSlotMaterials);
     Run("Modeling extrude and inset", TestModelingExtrudeInset);
     Run("Modeling bevel, loop cut and knife", TestModelingBevelCut);
     Run("Modeling fill, bridge and dissolve", TestModelingFillDissolve);

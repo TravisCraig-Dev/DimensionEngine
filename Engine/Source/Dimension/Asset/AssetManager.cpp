@@ -264,6 +264,11 @@ namespace Dimension
             {
                 const ImportedMaterial& im = data.Materials[i];
                 names[i] = im.Name;
+                if (im.Asset && AssetManager::GetMetadata(AssetHandle(im.Asset)))
+                {
+                    slots[i] = AssetHandle(im.Asset);
+                    continue;
+                }
                 if (i < extracted.size() && extracted[i].is_number_unsigned())
                 {
                     AssetHandle h(extracted[i].get<uint64_t>());
@@ -702,7 +707,16 @@ namespace Dimension
         std::vector<std::string> names;
         for (const auto& m : data.Materials) names.push_back(m.Name);
         auto it = s->MeshMaterialNames.find(handle);
-        if (meta && (it == s->MeshMaterialNames.end() || it->second != names)) RegisterMeshMaterials(handle, *meta, data);
+        // (again when a slot's material asset changed too)
+        bool assetsChanged = false;
+        if (auto mats = s->MeshMaterials.find(handle); mats != s->MeshMaterials.end() && mats->second.size() == data.Materials.size())
+            for (size_t i = 0; i < data.Materials.size(); ++i)
+            {
+                AssetHandle want(data.Materials[i].Asset);
+                bool wantAsset = data.Materials[i].Asset && GetMetadata(want);
+                if (wantAsset ? mats->second[i] != want : !IsSubAsset(mats->second[i])) assetsChanged = true;
+            }
+        if (meta && (it == s->MeshMaterialNames.end() || it->second != names || assetsChanged)) RegisterMeshMaterials(handle, *meta, data);
         auto shared = std::make_shared<const MeshData>(std::move(data));
         s->MeshDatas[handle] = shared;
         // (nothing to draw, e.g. every face of a model deleted: no GPU mesh)

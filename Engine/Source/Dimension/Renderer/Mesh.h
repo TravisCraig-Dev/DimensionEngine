@@ -67,6 +67,7 @@ namespace Dimension
         std::string Name;
         Material Values;
         int32_t BaseColorImage = -1, NormalImage = -1, MetallicRoughnessImage = -1, EmissionImage = -1;
+        uint64_t Asset = 0; // a material asset (GUID) the slot uses instead (models made in the editor)
     };
 
     // Per-model import settings (stored in the model's .meta).

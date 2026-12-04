@@ -161,6 +161,47 @@ namespace Editor
         return AssetManager::Import(path);
     }
 
+    void MeshEditMode::TakeMaterials(EditableMesh& model, AssetHandle source)
+    {
+        if (AssetManager::IsBuiltin(source)) return;
+        // Materials embedded in the file can't be referenced from another: extracted to .mat assets first.
+        const auto& slots = AssetManager::GetMeshMaterials(source);
+        if (std::any_of(slots.begin(), slots.end(), [](AssetHandle h) { return AssetManager::IsSubAsset(h); }) &&
+            AssetManager::ExtractMeshMaterials(source))
+            Log::Info("Extracted the materials of {} for its editable copy", AssetManager::GetDisplayName(source));
+        const auto& materials = AssetManager::GetMeshMaterials(source);
+        for (size_t i = 0; i < materials.size() && i < model.MaterialSlots.size(); ++i)
+            if (materials[i].IsValid() && !AssetManager::IsSubAsset(materials[i])) model.MaterialSlots[i].Material = (uint64_t)materials[i];
+    }
+
+    AssetHandle MeshEditMode::EditableModelFor(AssetHandle mesh)
+    {
+        const AssetMetadata* meta = AssetManager::GetMetadata(mesh);
+        if (!meta || meta->Type != AssetType::Mesh) return AssetHandle::None();
+        if (meta->Path.extension() == ".dmodel") return mesh;
+        const std::string sourceName = meta->Path.generic_string(); // (meta may move once the copy is imported)
+        fs::path source = AssetManager::GetAbsolutePath(mesh);
+        fs::path copyPath = source.parent_path() / (source.stem().string() + ".dmodel");
+        if (fs::exists(copyPath)) return AssetManager::Import(copyPath); // made from it earlier
+        auto data = AssetManager::GetMeshData(mesh);
+        if (!data)
+        {
+            Log::Error("Could not read the model {}", sourceName);
+            return AssetHandle::None();
+        }
+        EditableMesh copy = EditableMesh::FromMeshData(*data);
+        copy.Name = source.stem().string();
+        TakeMaterials(copy, mesh);
+        if (!copy.Save(copyPath))
+        {
+            Log::Error("Could not write the model {}", copyPath.string());
+            return AssetHandle::None();
+        }
+        AssetHandle model = AssetManager::Import(copyPath);
+        if (model.IsValid()) Log::Info("Made an editable copy of {}: {}", sourceName, AssetManager::GetMetadata(model)->Path.generic_string());
+        return model;
+    }
+
     Entity MeshEditMode::CreateModelObject(EditorContext& ctx, Primitive p, Entity parent)
     {
         std::string name = PrimitiveName(p);
@@ -2416,6 +2457,71 @@ namespace Editor
 
     // ---- Modifiers (the Inspector)
 
+    void MeshEditMode::DrawMaterialSlots(EditableMesh& mesh, bool live, const std::function<void(const char*)>& begin)
+    {
+        if (!ImGui::TreeNodeEx("Material Slots", ImGuiTreeNodeFlags_DefaultOpen)) return;
+        // Each slot's material draws the faces using it (a Mesh Renderer's Materials override them per object).
+        auto& slots = mesh.MaterialSlots;
+        int remove = -1;
+        for (int i = 0; i < (int)slots.size(); ++i)
+        {
+            ImGui::PushID(i);
+            AssetHandle material(slots[i].Material);
+            std::string label = std::to_string(i) + "  " + slots[i].Name;
+            if (UI::BeginProperties("##slot"))
+            {
+                if (UI::AssetField(label.c_str(), material, AssetType::Material).Changed)
+                {
+                    begin("Assign Slot Material");
+                    slots[i].Material = (uint64_t)material;
+                }
+                UI::EndProperties();
+            }
+            if (live)
+            {
+                // Edit Mode: the selected faces to this slot, or the slot's faces selected.
+                if (ImGui::SmallButton("Assign"))
+                {
+                    ops::FlushSelection(mesh, m_Mode);
+                    begin("Assign Material Slot");
+                    for (Face& f : mesh.Faces)
+                        if (f.Flags & Selected) f.Material = i;
+                }
+                ImGui::SetItemTooltip("The selected faces use this slot");
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Select"))
+                {
+                    ops::FlushSelection(mesh, m_Mode);
+                    for (uint32_t f = 0; f < (uint32_t)mesh.Faces.size(); ++f)
+                        if (mesh.Faces[f].Material == i && !(mesh.Faces[f].Flags & Hidden)) ops::SelectFace(mesh, f, true);
+                    ops::FlushSelection(mesh, m_Mode);
+                    SelectionChanged();
+                }
+                ImGui::SetItemTooltip("Select the faces using this slot");
+                ImGui::SameLine();
+            }
+            if (ImGui::SmallButton("Remove")) remove = i;
+            ImGui::SetItemTooltip("Its faces move to the slot before it");
+            ImGui::PopID();
+        }
+        if (remove >= 0)
+        {
+            begin("Remove Material Slot");
+            slots.erase(slots.begin() + remove);
+            for (Face& f : mesh.Faces)
+                if (f.Material >= remove && f.Material > 0) --f.Material;
+        }
+        if (ImGui::Button("Add Slot"))
+        {
+            begin("Add Material Slot");
+            // (no slots: every face is in slot 0, drawn with the renderer's material)
+            std::string name = slots.empty() ? "Material" : "Material " + std::to_string(slots.size());
+            slots.push_back(name);
+        }
+        if (slots.empty()) ImGui::TextDisabled("None: the object's Mesh Renderer material draws the model");
+        ImGui::TreePop();
+    }
+
     void MeshEditMode::DrawModifierPanel(Entity e)
     {
         Scene& scene = m_Ctx.ActiveScene();
@@ -2441,10 +2547,6 @@ namespace Editor
             }
             mesh = &m_PanelMesh;
         }
-        if (!ImGui::TreeNodeEx("Modifiers", ImGuiTreeNodeFlags_DefaultOpen))
-        {
-            return;
-        }
         bool changed = false;
         // Records the undo step (in Edit Mode) once per change; call before changing the mesh.
         auto begin = [&](const char* what) {
@@ -2458,266 +2560,270 @@ namespace Editor
             m_PanelEditing = true;
             changed = true;
         };
-        int moveFrom = -1, moveTo = -1, remove = -1, apply = -1;
-        auto& mods = mesh->Modifiers;
-        for (int i = 0; i < (int)mods.size(); ++i)
+        DrawMaterialSlots(*mesh, live, begin);
+        if (ImGui::TreeNodeEx("Modifiers", ImGuiTreeNodeFlags_DefaultOpen))
         {
-            ImGui::PushID(i);
-            Modifier edit = mods[i];
-            bool modChanged = false;
-            bool on = edit.Enabled;
-            if (ImGui::Checkbox("##on", &on))
+            int moveFrom = -1, moveTo = -1, remove = -1, apply = -1;
+            auto& mods = mesh->Modifiers;
+            for (int i = 0; i < (int)mods.size(); ++i)
             {
-                edit.Enabled = on;
-                modChanged = true;
-            }
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Enabled");
-            ImGui::SameLine();
-            bool open = ImGui::TreeNodeEx("##mod", ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_AllowOverlap, "%s", ModifierTypeName(edit.Type));
-            float right = ImGui::GetContentRegionMax().x;
-            ImGui::SameLine(std::max(ImGui::GetCursorPosX(), right - 150.0f));
-            ImGui::BeginDisabled(i == 0);
-            if (ImGui::SmallButton("Up"))
-            {
-                moveFrom = i;
-                moveTo = i - 1;
-            }
-            ImGui::EndDisabled();
-            ImGui::SameLine(0.0f, 2.0f);
-            ImGui::BeginDisabled(i + 1 == (int)mods.size());
-            if (ImGui::SmallButton("Down"))
-            {
-                moveFrom = i;
-                moveTo = i + 1;
-            }
-            ImGui::EndDisabled();
-            ImGui::SameLine(0.0f, 2.0f);
-            if (ImGui::SmallButton("Apply")) apply = i;
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Make this modifier's result the model itself (and remove the modifier)");
-            ImGui::SameLine(0.0f, 2.0f);
-            if (ImGui::SmallButton("X")) remove = i;
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Remove");
-            if (open)
-            {
-                if (UI::BeginProperties("##modprops"))
+                ImGui::PushID(i);
+                Modifier edit = mods[i];
+                bool modChanged = false;
+                bool on = edit.Enabled;
+                if (ImGui::Checkbox("##on", &on))
                 {
-                    switch (edit.Type)
+                    edit.Enabled = on;
+                    modChanged = true;
+                }
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Enabled");
+                ImGui::SameLine();
+                bool open = ImGui::TreeNodeEx("##mod", ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_AllowOverlap, "%s", ModifierTypeName(edit.Type));
+                float right = ImGui::GetContentRegionMax().x;
+                ImGui::SameLine(std::max(ImGui::GetCursorPosX(), right - 150.0f));
+                ImGui::BeginDisabled(i == 0);
+                if (ImGui::SmallButton("Up"))
+                {
+                    moveFrom = i;
+                    moveTo = i - 1;
+                }
+                ImGui::EndDisabled();
+                ImGui::SameLine(0.0f, 2.0f);
+                ImGui::BeginDisabled(i + 1 == (int)mods.size());
+                if (ImGui::SmallButton("Down"))
+                {
+                    moveFrom = i;
+                    moveTo = i + 1;
+                }
+                ImGui::EndDisabled();
+                ImGui::SameLine(0.0f, 2.0f);
+                if (ImGui::SmallButton("Apply")) apply = i;
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Make this modifier's result the model itself (and remove the modifier)");
+                ImGui::SameLine(0.0f, 2.0f);
+                if (ImGui::SmallButton("X")) remove = i;
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Remove");
+                if (open)
+                {
+                    if (UI::BeginProperties("##modprops"))
                     {
-                    case ModifierType::Subdivision:
-                        UI::PropertyLabel("Levels", "Each level splits every face into quads and smooths (4x the faces)");
-                        modChanged |= ImGui::SliderInt("##levels", &edit.Levels, 0, 4);
-                        UI::PropertyLabel("Use Creases", "Edge creases (Ctrl+E in Edit Mode) keep edges sharp");
-                        modChanged |= ImGui::Checkbox("##creases", &edit.UseCreases);
-                        break;
-                    case ModifierType::Mirror:
-                        UI::PropertyLabel("Axes", "Mirrored across the model's own planes through its origin");
-                        modChanged |= ImGui::Checkbox("X##ax", &edit.Axis[0]);
-                        ImGui::SameLine();
-                        modChanged |= ImGui::Checkbox("Y##ay", &edit.Axis[1]);
-                        ImGui::SameLine();
-                        modChanged |= ImGui::Checkbox("Z##az", &edit.Axis[2]);
-                        UI::PropertyLabel("Merge", "Weld vertices on the mirror plane");
-                        modChanged |= ImGui::Checkbox("##merge", &edit.Merge);
-                        UI::PropertyLabel("Merge Distance");
-                        modChanged |= ImGui::DragFloat("##dist", &edit.MergeDistance, 0.0005f, 0.0f, 1.0f, "%.4f");
-                        break;
-                    case ModifierType::Array:
-                        UI::PropertyLabel("Count");
-                        modChanged |= ImGui::SliderInt("##count", &edit.Count, 1, 50);
-                        UI::PropertyLabel("Relative Offset", "Each copy moves by this times the model's size");
-                        modChanged |= ImGui::Checkbox("##rel", &edit.UseRelativeOffset);
-                        if (edit.UseRelativeOffset)
+                        switch (edit.Type)
                         {
-                            UI::PropertyLabel("Factor");
-                            modChanged |= ImGui::DragFloat3("##relv", &edit.RelativeOffset.x, 0.01f);
-                        }
-                        UI::PropertyLabel("Constant Offset", "Each copy moves by this distance too");
-                        modChanged |= ImGui::Checkbox("##const", &edit.UseConstantOffset);
-                        if (edit.UseConstantOffset)
-                        {
-                            UI::PropertyLabel("Distance");
-                            modChanged |= ImGui::DragFloat3("##constv", &edit.ConstantOffset.x, 0.01f);
-                        }
-                        UI::PropertyLabel("Merge", "Weld vertices of neighbouring copies that touch");
-                        modChanged |= ImGui::Checkbox("##merge", &edit.Merge);
-                        if (edit.Merge)
-                        {
+                        case ModifierType::Subdivision:
+                            UI::PropertyLabel("Levels", "Each level splits every face into quads and smooths (4x the faces)");
+                            modChanged |= ImGui::SliderInt("##levels", &edit.Levels, 0, 4);
+                            UI::PropertyLabel("Use Creases", "Edge creases (Ctrl+E in Edit Mode) keep edges sharp");
+                            modChanged |= ImGui::Checkbox("##creases", &edit.UseCreases);
+                            break;
+                        case ModifierType::Mirror:
+                            UI::PropertyLabel("Axes", "Mirrored across the model's own planes through its origin");
+                            modChanged |= ImGui::Checkbox("X##ax", &edit.Axis[0]);
+                            ImGui::SameLine();
+                            modChanged |= ImGui::Checkbox("Y##ay", &edit.Axis[1]);
+                            ImGui::SameLine();
+                            modChanged |= ImGui::Checkbox("Z##az", &edit.Axis[2]);
+                            UI::PropertyLabel("Merge", "Weld vertices on the mirror plane");
+                            modChanged |= ImGui::Checkbox("##merge", &edit.Merge);
                             UI::PropertyLabel("Merge Distance");
                             modChanged |= ImGui::DragFloat("##dist", &edit.MergeDistance, 0.0005f, 0.0f, 1.0f, "%.4f");
-                        }
-                        break;
-                    case ModifierType::Bevel:
-                        UI::PropertyLabel("Width");
-                        modChanged |= ImGui::DragFloat("##width", &edit.Width, 0.002f, 0.0f, 100.0f, "%.3f");
-                        UI::PropertyLabel("Segments", "More segments round the bevel");
-                        modChanged |= ImGui::SliderInt("##segs", &edit.Segments, 1, 16);
-                        UI::PropertyLabel("Angle Limit", "Only edges whose faces meet sharper than this (0: every edge)");
-                        modChanged |= ImGui::DragFloat("##angle", &edit.AngleLimit, 0.5f, 0.0f, 180.0f, "%.0f deg");
-                        break;
-                    case ModifierType::Solidify:
-                        UI::PropertyLabel("Thickness");
-                        modChanged |= ImGui::DragFloat("##thick", &edit.Thickness, 0.002f, -100.0f, 100.0f, "%.3f");
-                        UI::PropertyLabel("Offset", "-1: behind the surface, 0: centered, 1: in front");
-                        modChanged |= ImGui::SliderFloat("##offset", &edit.Offset, -1.0f, 1.0f, "%.2f");
-                        UI::PropertyLabel("Fill Rim", "Close the open borders between the two sides");
-                        modChanged |= ImGui::Checkbox("##rim", &edit.FillRim);
-                        break;
-                    case ModifierType::Boolean:
-                    {
-                        UI::PropertyLabel("Operation");
-                        const char* opsNames[] = { "Difference", "Union", "Intersect" };
-                        modChanged |= ImGui::Combo("##op", &edit.Operation, opsNames, 3);
-                        break;
-                    }
-                    case ModifierType::Decimate:
-                        UI::PropertyLabel("Ratio", "The share of triangles to keep");
-                        modChanged |= ImGui::SliderFloat("##ratio", &edit.Ratio, 0.01f, 1.0f, "%.2f");
-                        break;
-                    case ModifierType::Weld:
-                        UI::PropertyLabel("Distance", "Vertices closer than this merge");
-                        modChanged |= ImGui::DragFloat("##dist", &edit.MergeDistance, 0.0005f, 0.0f, 10.0f, "%.4f");
-                        break;
-                    case ModifierType::Displace:
-                    {
-                        UI::PropertyLabel("Strength");
-                        modChanged |= ImGui::DragFloat("##strength", &edit.Strength, 0.005f, -100.0f, 100.0f, "%.3f");
-                        UI::PropertyLabel("Midlevel", "The noise value that stays put (0..1)");
-                        modChanged |= ImGui::SliderFloat("##mid", &edit.Midlevel, 0.0f, 1.0f, "%.2f");
-                        UI::PropertyLabel("Noise Size", "How large the bumps are");
-                        modChanged |= ImGui::DragFloat("##size", &edit.NoiseSize, 0.01f, 0.001f, 1000.0f, "%.3f");
-                        UI::PropertyLabel("Direction");
-                        const char* dirs[] = { "Normal", "X", "Y", "Z" };
-                        modChanged |= ImGui::Combo("##dir", &edit.Direction, dirs, 4);
-                        UI::PropertyLabel("Seed");
-                        modChanged |= ImGui::DragInt("##seed", &edit.Seed, 0.2f);
-                        break;
-                    }
-                    case ModifierType::Multires:
-                    {
-                        UI::PropertyLabel("Levels", "Subdivision levels holding sculpted detail (Sculpt Mode sculpts the finest)");
-                        ImGui::Text("%d", edit.Levels);
-                        ImGui::SameLine();
-                        if (ImGui::SmallButton("Subdivide"))
+                            break;
+                        case ModifierType::Array:
+                            UI::PropertyLabel("Count");
+                            modChanged |= ImGui::SliderInt("##count", &edit.Count, 1, 50);
+                            UI::PropertyLabel("Relative Offset", "Each copy moves by this times the model's size");
+                            modChanged |= ImGui::Checkbox("##rel", &edit.UseRelativeOffset);
+                            if (edit.UseRelativeOffset)
+                            {
+                                UI::PropertyLabel("Factor");
+                                modChanged |= ImGui::DragFloat3("##relv", &edit.RelativeOffset.x, 0.01f);
+                            }
+                            UI::PropertyLabel("Constant Offset", "Each copy moves by this distance too");
+                            modChanged |= ImGui::Checkbox("##const", &edit.UseConstantOffset);
+                            if (edit.UseConstantOffset)
+                            {
+                                UI::PropertyLabel("Distance");
+                                modChanged |= ImGui::DragFloat3("##constv", &edit.ConstantOffset.x, 0.01f);
+                            }
+                            UI::PropertyLabel("Merge", "Weld vertices of neighbouring copies that touch");
+                            modChanged |= ImGui::Checkbox("##merge", &edit.Merge);
+                            if (edit.Merge)
+                            {
+                                UI::PropertyLabel("Merge Distance");
+                                modChanged |= ImGui::DragFloat("##dist", &edit.MergeDistance, 0.0005f, 0.0f, 1.0f, "%.4f");
+                            }
+                            break;
+                        case ModifierType::Bevel:
+                            UI::PropertyLabel("Width");
+                            modChanged |= ImGui::DragFloat("##width", &edit.Width, 0.002f, 0.0f, 100.0f, "%.3f");
+                            UI::PropertyLabel("Segments", "More segments round the bevel");
+                            modChanged |= ImGui::SliderInt("##segs", &edit.Segments, 1, 16);
+                            UI::PropertyLabel("Angle Limit", "Only edges whose faces meet sharper than this (0: every edge)");
+                            modChanged |= ImGui::DragFloat("##angle", &edit.AngleLimit, 0.5f, 0.0f, 180.0f, "%.0f deg");
+                            break;
+                        case ModifierType::Solidify:
+                            UI::PropertyLabel("Thickness");
+                            modChanged |= ImGui::DragFloat("##thick", &edit.Thickness, 0.002f, -100.0f, 100.0f, "%.3f");
+                            UI::PropertyLabel("Offset", "-1: behind the surface, 0: centered, 1: in front");
+                            modChanged |= ImGui::SliderFloat("##offset", &edit.Offset, -1.0f, 1.0f, "%.2f");
+                            UI::PropertyLabel("Fill Rim", "Close the open borders between the two sides");
+                            modChanged |= ImGui::Checkbox("##rim", &edit.FillRim);
+                            break;
+                        case ModifierType::Boolean:
                         {
-                            ModifierOps::MultiresSubdivide(*mesh, edit);
+                            UI::PropertyLabel("Operation");
+                            const char* opsNames[] = { "Difference", "Union", "Intersect" };
+                            modChanged |= ImGui::Combo("##op", &edit.Operation, opsNames, 3);
+                            break;
+                        }
+                        case ModifierType::Decimate:
+                            UI::PropertyLabel("Ratio", "The share of triangles to keep");
+                            modChanged |= ImGui::SliderFloat("##ratio", &edit.Ratio, 0.01f, 1.0f, "%.2f");
+                            break;
+                        case ModifierType::Weld:
+                            UI::PropertyLabel("Distance", "Vertices closer than this merge");
+                            modChanged |= ImGui::DragFloat("##dist", &edit.MergeDistance, 0.0005f, 0.0f, 10.0f, "%.4f");
+                            break;
+                        case ModifierType::Displace:
+                        {
+                            UI::PropertyLabel("Strength");
+                            modChanged |= ImGui::DragFloat("##strength", &edit.Strength, 0.005f, -100.0f, 100.0f, "%.3f");
+                            UI::PropertyLabel("Midlevel", "The noise value that stays put (0..1)");
+                            modChanged |= ImGui::SliderFloat("##mid", &edit.Midlevel, 0.0f, 1.0f, "%.2f");
+                            UI::PropertyLabel("Noise Size", "How large the bumps are");
+                            modChanged |= ImGui::DragFloat("##size", &edit.NoiseSize, 0.01f, 0.001f, 1000.0f, "%.3f");
+                            UI::PropertyLabel("Direction");
+                            const char* dirs[] = { "Normal", "X", "Y", "Z" };
+                            modChanged |= ImGui::Combo("##dir", &edit.Direction, dirs, 4);
+                            UI::PropertyLabel("Seed");
+                            modChanged |= ImGui::DragInt("##seed", &edit.Seed, 0.2f);
+                            break;
+                        }
+                        case ModifierType::Multires:
+                        {
+                            UI::PropertyLabel("Levels", "Subdivision levels holding sculpted detail (Sculpt Mode sculpts the finest)");
+                            ImGui::Text("%d", edit.Levels);
+                            ImGui::SameLine();
+                            if (ImGui::SmallButton("Subdivide"))
+                            {
+                                ModifierOps::MultiresSubdivide(*mesh, edit);
+                                modChanged = true;
+                            }
+                            if (ImGui::IsItemHovered()) ImGui::SetTooltip("One more level: the sculpted surface subdivided smoothly (4x the faces)");
+                            ImGui::SameLine();
+                            ImGui::BeginDisabled(edit.Levels == 0);
+                            if (ImGui::SmallButton("Delete Higher"))
+                            {
+                                ModifierOps::MultiresDeleteHigher(*mesh, edit);
+                                modChanged = true;
+                            }
+                            ImGui::EndDisabled();
+                            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Removes the finest level (its detail is lost)");
+                            UI::PropertyLabel("Viewport", "The level the object shows (a coarser one is quicker)");
+                            modChanged |= ImGui::SliderInt("##viewlevels", &edit.ViewLevels, 0, std::max(edit.Levels, 1));
+                            // (Catmull-Clark's counts per level: V + E + F vertices, 2E + sides edges, `sides` quads)
+                            size_t verts = mesh->VertexCount(), edges = mesh->Topo().Edges.size(), faces = mesh->FaceCount(), sides = 0;
+                            for (const Face& f : mesh->Faces) sides += f.Verts.size();
+                            for (int l = 0; l < edit.Levels; ++l)
+                            {
+                                size_t nv = verts + edges + faces, ne = 2 * edges + sides;
+                                verts = nv;
+                                edges = ne;
+                                faces = sides;
+                                sides = 4 * faces;
+                            }
+                            if (!edit.Displacements.empty() && edit.Levels > 0 && edit.Displacements.size() != verts)
+                                ImGui::TextColored(ImVec4(1.0f, 0.7f, 0.3f, 1.0f), "The base's faces changed: the sculpted detail no longer fits");
+                            break;
+                        }
+                        case ModifierType::Shrinkwrap:
+                        {
+                            UI::PropertyLabel("Mode", "Nearest Surface Point, or along each vertex's normal (Project)");
+                            const char* modes[] = { "Nearest Surface Point", "Project" };
+                            modChanged |= ImGui::Combo("##wrapmode", &edit.WrapMode, modes, 2);
+                            UI::PropertyLabel("Offset", "Kept this far out from the surface");
+                            modChanged |= ImGui::DragFloat("##wrapoffset", &edit.WrapOffset, 0.001f, -10.0f, 10.0f, "%.3f");
+                            break;
+                        }
+                        default: break;
+                        }
+                        UI::EndProperties();
+                    }
+                    if ((edit.Type == ModifierType::Boolean || edit.Type == ModifierType::Shrinkwrap) && UI::BeginProperties("##boolprops"))
+                    {
+                        AssetHandle operand(edit.Operand);
+                        if (UI::AssetField("Model", operand, AssetType::Mesh).Changed && operand != asset)
+                        {
+                            edit.Operand = (uint64_t)operand;
                             modChanged = true;
                         }
-                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("One more level: the sculpted surface subdivided smoothly (4x the faces)");
-                        ImGui::SameLine();
-                        ImGui::BeginDisabled(edit.Levels == 0);
-                        if (ImGui::SmallButton("Delete Higher"))
+                        // Take the model and placement of an object in the scene (a cutter placed where it should cut).
+                        Entity from = Entity::Null();
+                        if (UI::EntityField("From Object", from, scene, [&](Entity x) { return x != e && reg.Has<MeshRendererComponent>(x); }, "Mesh Renderer").Changed &&
+                            scene.IsValid(from))
                         {
-                            ModifierOps::MultiresDeleteHigher(*mesh, edit);
+                            edit.Operand = (uint64_t)reg.Get<MeshRendererComponent>(from).Mesh;
+                            glm::mat4 rel = glm::inverse(reg.Get<TransformComponent>(e).World) * reg.Get<TransformComponent>(from).World;
+                            glm::vec3 skew;
+                            glm::vec4 persp;
+                            glm::quat rot;
+                            glm::decompose(rel, edit.OperandScale, rot, edit.OperandPosition, skew, persp);
+                            edit.OperandRotation = glm::degrees(glm::eulerAngles(rot));
                             modChanged = true;
                         }
-                        ImGui::EndDisabled();
-                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Removes the finest level (its detail is lost)");
-                        UI::PropertyLabel("Viewport", "The level the object shows (a coarser one is quicker)");
-                        modChanged |= ImGui::SliderInt("##viewlevels", &edit.ViewLevels, 0, std::max(edit.Levels, 1));
-                        // (Catmull-Clark's counts per level: V + E + F vertices, 2E + sides edges, `sides` quads)
-                        size_t verts = mesh->VertexCount(), edges = mesh->Topo().Edges.size(), faces = mesh->FaceCount(), sides = 0;
-                        for (const Face& f : mesh->Faces) sides += f.Verts.size();
-                        for (int l = 0; l < edit.Levels; ++l)
-                        {
-                            size_t nv = verts + edges + faces, ne = 2 * edges + sides;
-                            verts = nv;
-                            edges = ne;
-                            faces = sides;
-                            sides = 4 * faces;
-                        }
-                        if (!edit.Displacements.empty() && edit.Levels > 0 && edit.Displacements.size() != verts)
-                            ImGui::TextColored(ImVec4(1.0f, 0.7f, 0.3f, 1.0f), "The base's faces changed: the sculpted detail no longer fits");
-                        break;
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Uses that object's mesh where it stands now (hide or delete it afterwards)");
+                        modChanged |= UI::Vec3Control("Position", edit.OperandPosition, 0.0f, 0.01f).Changed;
+                        modChanged |= UI::Vec3Control("Rotation", edit.OperandRotation, 0.0f, 0.5f).Changed;
+                        modChanged |= UI::Vec3Control("Scale", edit.OperandScale, 1.0f, 0.01f).Changed;
+                        UI::EndProperties();
+                        if (ImGui::SmallButton("Update")) changed = true; // (the other model changed)
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Work it out again (after the other model changed)");
                     }
-                    case ModifierType::Shrinkwrap:
-                    {
-                        UI::PropertyLabel("Mode", "Nearest Surface Point, or along each vertex's normal (Project)");
-                        const char* modes[] = { "Nearest Surface Point", "Project" };
-                        modChanged |= ImGui::Combo("##wrapmode", &edit.WrapMode, modes, 2);
-                        UI::PropertyLabel("Offset", "Kept this far out from the surface");
-                        modChanged |= ImGui::DragFloat("##wrapoffset", &edit.WrapOffset, 0.001f, -10.0f, 10.0f, "%.3f");
-                        break;
-                    }
-                    default: break;
-                    }
-                    UI::EndProperties();
+                    ImGui::TreePop();
                 }
-                if ((edit.Type == ModifierType::Boolean || edit.Type == ModifierType::Shrinkwrap) && UI::BeginProperties("##boolprops"))
+                if (modChanged)
                 {
-                    AssetHandle operand(edit.Operand);
-                    if (UI::AssetField("Model", operand, AssetType::Mesh).Changed && operand != asset)
-                    {
-                        edit.Operand = (uint64_t)operand;
-                        modChanged = true;
-                    }
-                    // Take the model and placement of an object in the scene (a cutter placed where it should cut).
-                    Entity from = Entity::Null();
-                    if (UI::EntityField("From Object", from, scene, [&](Entity x) { return x != e && reg.Has<MeshRendererComponent>(x); }, "Mesh Renderer").Changed &&
-                        scene.IsValid(from))
-                    {
-                        edit.Operand = (uint64_t)reg.Get<MeshRendererComponent>(from).Mesh;
-                        glm::mat4 rel = glm::inverse(reg.Get<TransformComponent>(e).World) * reg.Get<TransformComponent>(from).World;
-                        glm::vec3 skew;
-                        glm::vec4 persp;
-                        glm::quat rot;
-                        glm::decompose(rel, edit.OperandScale, rot, edit.OperandPosition, skew, persp);
-                        edit.OperandRotation = glm::degrees(glm::eulerAngles(rot));
-                        modChanged = true;
-                    }
-                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Uses that object's mesh where it stands now (hide or delete it afterwards)");
-                    modChanged |= UI::Vec3Control("Position", edit.OperandPosition, 0.0f, 0.01f).Changed;
-                    modChanged |= UI::Vec3Control("Rotation", edit.OperandRotation, 0.0f, 0.5f).Changed;
-                    modChanged |= UI::Vec3Control("Scale", edit.OperandScale, 1.0f, 0.01f).Changed;
-                    UI::EndProperties();
-                    if (ImGui::SmallButton("Update")) changed = true; // (the other model changed)
-                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Work it out again (after the other model changed)");
+                    begin("Modifier Settings");
+                    mods[i] = edit;
                 }
-                ImGui::TreePop();
+                ImGui::PopID();
             }
-            if (modChanged)
+            if (moveFrom >= 0)
             {
-                begin("Modifier Settings");
-                mods[i] = edit;
+                begin("Move Modifier");
+                std::swap(mods[(size_t)moveFrom], mods[(size_t)moveTo]);
             }
-            ImGui::PopID();
+            else if (remove >= 0)
+            {
+                begin("Remove Modifier");
+                mods.erase(mods.begin() + remove);
+            }
+            else if (apply >= 0)
+            {
+                begin("Apply Modifier");
+                Modifier m = mods[(size_t)apply];
+                std::vector<Modifier> rest = mods;
+                rest.erase(rest.begin() + apply);
+                EditableMesh base = *mesh;
+                base.Modifiers.clear();
+                EditableMesh result = ApplyModifier(base, m);
+                result.Name = mesh->Name;
+                result.Modifiers = std::move(rest);
+                *mesh = std::move(result);
+                if (apply > 0) Log::Warn("Applied a modifier that was not first: the ones above it still apply on top of the result");
+            }
+            if (ImGui::Button("Add Modifier")) ImGui::OpenPopup("AddModifier");
+            if (ImGui::BeginPopup("AddModifier"))
+            {
+                for (int t = 0; t < (int)ModifierType::Count; ++t)
+                    if (ImGui::MenuItem(ModifierTypeName((ModifierType)t)))
+                    {
+                        begin("Add Modifier");
+                        mods.push_back(Modifier::Make((ModifierType)t));
+                    }
+                ImGui::EndPopup();
+            }
+            if (mods.empty()) ImGui::TextDisabled("Non-destructive: the model stays as modelled, the object shows the result");
+            ImGui::TreePop();
         }
-        if (moveFrom >= 0)
-        {
-            begin("Move Modifier");
-            std::swap(mods[(size_t)moveFrom], mods[(size_t)moveTo]);
-        }
-        else if (remove >= 0)
-        {
-            begin("Remove Modifier");
-            mods.erase(mods.begin() + remove);
-        }
-        else if (apply >= 0)
-        {
-            begin("Apply Modifier");
-            Modifier m = mods[(size_t)apply];
-            std::vector<Modifier> rest = mods;
-            rest.erase(rest.begin() + apply);
-            EditableMesh base = *mesh;
-            base.Modifiers.clear();
-            EditableMesh result = ApplyModifier(base, m);
-            result.Name = mesh->Name;
-            result.Modifiers = std::move(rest);
-            *mesh = std::move(result);
-            if (apply > 0) Log::Warn("Applied a modifier that was not first: the ones above it still apply on top of the result");
-        }
-        if (ImGui::Button("Add Modifier")) ImGui::OpenPopup("AddModifier");
-        if (ImGui::BeginPopup("AddModifier"))
-        {
-            for (int t = 0; t < (int)ModifierType::Count; ++t)
-                if (ImGui::MenuItem(ModifierTypeName((ModifierType)t)))
-                {
-                    begin("Add Modifier");
-                    mods.push_back(Modifier::Make((ModifierType)t));
-                }
-            ImGui::EndPopup();
-        }
-        if (mods.empty()) ImGui::TextDisabled("Non-destructive: the model stays as modelled, the object shows the result");
-        ImGui::TreePop();
 
         if (changed)
         {
@@ -2773,19 +2879,14 @@ namespace Editor
             if (data)
             {
                 EditableMesh mesh = EditableMesh::FromMeshData(*data);
-                // Imported models keep their material slots' materials.
-                const std::vector<AssetHandle> materials = AssetManager::IsBuiltin(source) ? std::vector<AssetHandle>{} : AssetManager::GetMeshMaterials(source);
+                TakeMaterials(mesh, source); // (imported models keep their materials, in the model's slots)
                 std::string name = meshName;
                 std::erase_if(name, [](char c) { return std::strchr("<>:\"/\\|?*", c) != nullptr; });
                 AssetHandle model = CreateModelAsset(mesh, AssetManager::GetAssetsDirectory() / "Models", name.empty() ? "Model" : name);
                 if (model.IsValid())
                 {
                     m_Ctx.RecordUndo("Make Model Editable");
-                    auto& mr = scene.GetRegistry().Get<MeshRendererComponent>(m_ConvertEntity);
-                    mr.Mesh = model;
-                    if (mr.Materials.size() < materials.size()) mr.Materials.resize(materials.size(), AssetHandle::None());
-                    for (size_t i = 0; i < materials.size(); ++i)
-                        if (!mr.Materials[i].IsValid() && !AssetManager::IsSubAsset(materials[i])) mr.Materials[i] = materials[i];
+                    scene.GetRegistry().Get<MeshRendererComponent>(m_ConvertEntity).Mesh = model;
                     m_Ctx.MarkDirty();
                     Log::Info("Made an editable copy: {}", AssetManager::GetMetadata(model)->Path.generic_string());
                     m_Ctx.Select(m_ConvertEntity);

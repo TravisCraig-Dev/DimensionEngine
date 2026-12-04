@@ -119,7 +119,7 @@ namespace Editor
             if (isDir) m_EnterDir = path;
             else if (type == AssetType::Scene) m_Ctx.RequestOpenScene = path;
             else if (type == AssetType::Prefab && handle.IsValid()) m_Ctx.RequestOpenPrefab = handle;
-            else if (path.extension() == ".dmodel" && handle.IsValid()) m_Ctx.RequestOpenModel = handle; // Model Mode
+            else if (type == AssetType::Mesh && handle.IsValid()) m_Ctx.RequestOpenModel = handle; // Model Mode (imported: an editable copy)
             else if (type == AssetType::Song && handle.IsValid()) m_Ctx.RequestOpenSong = handle;           // Music Mode
             else if (type == AssetType::VisualEffect && handle.IsValid()) m_Ctx.RequestOpenVisualEffect = handle;
             else if (path.extension() == ".cs") m_Ctx.RequestOpenScript = path;                             // Code Mode
@@ -178,7 +178,7 @@ namespace Editor
                 AssetHandle variant = Prefabs::CreateVariant(base, UniquePath(path.parent_path() / (path.stem().string() + " Variant.prefab")));
                 if (variant.IsValid()) m_Ctx.SelectedAsset = variant;
             }
-            if (path.extension() == ".dmodel" && ImGui::MenuItem("Open in Model Mode", nullptr, false, !m_Ctx.IsPlaying()))
+            if (type == AssetType::Mesh && ImGui::MenuItem("Open in Model Mode", nullptr, false, !m_Ctx.IsPlaying()))
                 m_Ctx.RequestOpenModel = AssetManager::GetHandle(path);
             if (path.extension() == ".scene" && ImGui::MenuItem("Open Additive", nullptr, false, !m_Ctx.IsPlaying()))
                 m_Ctx.RequestOpenAdditive = path;

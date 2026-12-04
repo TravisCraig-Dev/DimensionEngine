@@ -104,7 +104,7 @@ namespace Dimension::Modeling
         std::vector<int32_t> slotMap(std::max<size_t>(1, other.MaterialSlots.size()), 0);
         for (size_t i = 0; i < other.MaterialSlots.size(); ++i)
         {
-            auto it = std::find(MaterialSlots.begin(), MaterialSlots.end(), other.MaterialSlots[i]);
+            auto it = std::find_if(MaterialSlots.begin(), MaterialSlots.end(), [&](const MaterialSlot& m) { return m.Name == other.MaterialSlots[i].Name; });
             if (it == MaterialSlots.end())
             {
                 MaterialSlots.push_back(other.MaterialSlots[i]);
@@ -525,10 +525,11 @@ namespace Dimension::Modeling
             out.Indices.insert(out.Indices.end(), bySlot[s].begin(), bySlot[s].end());
             out.SubMeshes.push_back(sm);
         }
-        for (const auto& name : MaterialSlots)
+        for (const auto& slot : MaterialSlots)
         {
             ImportedMaterial m;
-            m.Name = name;
+            m.Name = slot.Name;
+            m.Asset = slot.Material;
             out.Materials.push_back(m);
         }
         // The armature: skeleton, each vertex's four strongest deform bones (none: the first bone), actions as clips.
@@ -643,7 +644,7 @@ namespace Dimension::Modeling
                 remap[i] = it->second;
             }
         }
-        for (const auto& mat : data.Materials) m.MaterialSlots.push_back(mat.Name.empty() ? "Material" : mat.Name);
+        for (const auto& mat : data.Materials) m.MaterialSlots.push_back({ mat.Name.empty() ? "Material" : mat.Name, mat.Asset });
 
         // Triangles -> faces.
         struct Tri
@@ -875,7 +876,14 @@ namespace Dimension::Modeling
         for (auto& [k, d] : sorted)
             if (d.Sharp || d.Seam || d.Crease != 0.0f) edges.push_back({ EdgeA(k), EdgeB(k), (d.Sharp ? 1 : 0) | (d.Seam ? 2 : 0), Round(d.Crease) });
         if (!edges.empty()) j["edges"] = std::move(edges);
-        if (!MaterialSlots.empty()) j["materials"] = MaterialSlots;
+        // Slots: a name, or [name, material GUID] when the slot has a material.
+        if (!MaterialSlots.empty())
+        {
+            json slots = json::array();
+            for (const auto& slot : MaterialSlots)
+                slots.push_back(slot.Material ? json::array({ slot.Name, slot.Material }) : json(slot.Name));
+            j["materials"] = std::move(slots);
+        }
         if (AutoSmooth) j["autoSmooth"] = Round(AutoSmoothAngle);
         if (!Modifiers.empty())
         {
@@ -1133,7 +1141,12 @@ namespace Dimension::Modeling
             d.Seam = bits & 2;
             d.Crease = e[3].get<float>();
         }
-        for (const auto& m : j.value("materials", json::array())) out.MaterialSlots.push_back(m.get<std::string>());
+        for (const auto& m : j.value("materials", json::array()))
+        {
+            if (m.is_string()) out.MaterialSlots.push_back({ m.get<std::string>(), 0 });
+            else if (m.is_array() && m.size() == 2 && m[0].is_string() && m[1].is_number_unsigned())
+                out.MaterialSlots.push_back({ m[0].get<std::string>(), m[1].get<uint64_t>() });
+        }
         if (j.contains("autoSmooth"))
         {
             out.AutoSmooth = true;
